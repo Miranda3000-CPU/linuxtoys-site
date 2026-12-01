@@ -304,26 +304,89 @@ _lt_arch_installed () {
 # entries first). Gear Lever, the AppImage route's integrator, points the
 # entry's Exec at the integrated file itself.
 _lt_appimage_paths () {
-	local dir entry exec_line
+	local dir entry key exec_line path
 	for dir in "${HOME}/.local/share/applications" /usr/share/applications; do
 		[ -d "$dir" ] || continue
 		while IFS= read -r entry; do
 			[ -n "$entry" ] || continue
-			exec_line=$(grep -m1 -h '^Exec=' "$entry" 2>/dev/null) || true
-			[ -n "$exec_line" ] || continue
-			exec_line=${exec_line#Exec=}
-			if [[ $exec_line == \"* ]]; then
-				exec_line=${exec_line#\"}
-				exec_line=${exec_line%%\"*}
-			else
-				exec_line=${exec_line%%[[:space:]]*}
-			fi
-			[ -n "$exec_line" ] || continue
-			case "${exec_line,,}" in
-				*linuxtoys*.appimage) printf '%s\n' "$exec_line" ;;
-			esac
+			for key in TryExec Exec; do
+				exec_line=$(grep -m1 -h "^${key}=" "$entry" 2>/dev/null) || continue
+				[ -n "$exec_line" ] || continue
+				exec_line=${exec_line#*=}
+				# Gear Lever wraps the real executable in an `env VAR=...`
+				# command and may quote a path containing spaces. Match the
+				# .appimage token itself instead of assuming argv[1] is the
+				# path; a LinuxToys fallback entry uses the plain path.
+				path=$(printf '%s\n' "$exec_line" |
+					grep -oiE "\"[^\"]*\.appimage\"|'[^']*\.appimage'|[^[:space:]]*\.appimage" |
+					head -n1) || true
+				[ -n "$path" ] || continue
+				path=${path%\"}
+				path=${path#\"}
+				path=${path%\'}
+				path=${path#\'}
+				# An env assignment can carry the .appimage token before the
+				# real executable (APPIMAGE=/path/appimage /path/appimage).
+				if [[ $path != /* && $path == *=* ]]; then
+					path=${path#*=}
+					path=${path%\"}
+					path=${path#\"}
+					path=${path%\'}
+					path=${path#\'}
+				fi
+				case "${path,,}" in
+					*linuxtoys*)
+						printf '%s\n' "$path"
+						break
+						;;
+				esac
+			done
 		done < <(grep -ils -- 'linuxtoys' "$dir"/*.desktop 2>/dev/null)
 	done
+	return 0
+}
+
+# Whether at least one integrated LinuxToys AppImage launcher points at an
+# executable file. Used to prove Gear Lever's exit status actually produced an
+# installation instead of a silent no-op.
+_lt_appimage_integrated () {
+	local path
+	while IFS= read -r path; do
+		[ -f "$path" ] && [ -x "$path" ] && return 0
+	done < <(_lt_appimage_paths)
+	return 1
+}
+
+# Drop the user-level launch artifacts that reference one AppImage path.
+# Gear Lever removes its own entry when it successfully removes an AppImage;
+# LinuxToys fallback integrations are not known to Gear Lever, so the desktop
+# entry and ~/.local/bin link must be scrubbed here after the file is removed.
+_lt_appimage_cleanup_artifacts () {
+	local target="$1" entry link link_target
+	local applications_dir="${HOME}/.local/share/applications"
+	[ -n "$target" ] || return 0
+
+	if [ -d "$applications_dir" ]; then
+		for entry in "$applications_dir"/*.desktop; do
+			[ -f "$entry" ] || continue
+			# Match the absolute path in Exec or TryExec; Gear Lever wraps the
+			# executable in `env ...` and may quote paths with spaces.
+			if grep -Fq -- "$target" "$entry"; then
+				rm -f -- "$entry" || return 1
+			fi
+		done
+		command -v update-desktop-database >/dev/null 2>&1 &&
+			update-desktop-database "$applications_dir" >/dev/null 2>&1 || true
+	fi
+
+	if [ -d "${HOME}/.local/bin" ]; then
+		for link in "${HOME}/.local/bin"/*; do
+			[ -L "$link" ] || continue
+			link_target=$(readlink -f -- "$link" 2>/dev/null) || continue
+			[ "$link_target" = "$target" ] || continue
+			rm -f -- "$link" || return 1
+		done
+	fi
 	return 0
 }
 
@@ -590,7 +653,8 @@ with path.open("rb") as source:
 if digest.hexdigest() != expected[0]:
     raise SystemExit("Release checksum mismatch")
 PYHASH
-    python3 "$_architecture_cli" files "$1" || error "Incompatible or unverified release payload."
+    _verify_refusal=$(python3 "$_architecture_cli" files "$1" 2>&1) ||
+        error "${_verify_refusal:-Incompatible or unverified release payload.}"
 }
 
 osdeb() {
@@ -694,27 +758,26 @@ osappimage() {
 	[ -n "${_appimage:-}" ] || error "No AppImage was found in the latest LinuxToys release."
 	[ -n "${_appimage_name:-}" ] || error "Could not determine the LinuxToys AppImage filename."
 
+	# Make the integration stack ready before touching any existing LinuxToys
+	# installation. A self-update from an eopkg install used to remove the
+	# package first and then fail on these checks, leaving the host without a
+	# working app. Solus does not ship Flatpak by default, so install it there
+	# instead of refusing the update.
 	if ! command -v flatpak >/dev/null 2>&1; then
-		error "Flatpak is required to install the LinuxToys AppImage on this system."
-	fi
-
-	# Migration: hosts that installed LinuxToys through rpm-ostree layering
-	# carry a native copy whose desktop entry would conflict with the
-	# AppImage integration. Remove it before integrating the new one.
-	if command -v rpm-ostree >/dev/null 2>&1 && [ -f /run/ostree-booted ] &&
-		rpm -qi linuxtoys >/dev/null 2>&1; then
-		printf "\e[0;36m[INFO]\e[m Removing existing rpm-ostree layered LinuxToys...\n"
-		sudo rpm-ostree remove linuxtoys ||
-			printf "\e[0;33m[WARN]\e[m Failed to remove the layered LinuxToys package; its desktop entry may keep appearing alongside the AppImage.\n"
-	fi
-
-	# Solus native packages can leave a conflicting desktop entry behind when
-	# the AppImage is integrated. Remove the eopkg installation first.
-	if [ "${ID:-}" = "solus" ] && command -v eopkg >/dev/null 2>&1 &&
-		eopkg list-installed linuxtoys >/dev/null 2>&1; then
-		printf "\e[0;36m[INFO]\e[m Removing existing eopkg LinuxToys installation...\n"
-		sudo eopkg remove -y linuxtoys ||
-			error "Failed to remove the existing eopkg LinuxToys installation."
+		if command -v eopkg >/dev/null 2>&1; then
+			printf "\e[0;36m[INFO]\e[m Installing Flatpak (required for the AppImage integration)...\n"
+			if ! sudo eopkg it -y flatpak; then
+				# A stale Solus repository index is a common first-install
+				# failure; refresh it once and retry before giving up.
+				sudo eopkg update-repo >/dev/null 2>&1 || true
+				sudo eopkg it -y flatpak ||
+					error "Failed to install Flatpak, which is required for the LinuxToys AppImage."
+			fi
+			command -v flatpak >/dev/null 2>&1 ||
+				error "Flatpak was installed but is not available in PATH."
+		else
+			error "Flatpak is required to install the LinuxToys AppImage on this system."
+		fi
 	fi
 
 	# Prefer the user's existing Flathub setup. If Flathub exists only system-wide,
@@ -752,34 +815,50 @@ osappimage() {
 	mkdir -p "${HOME}/AppImages" || error "Failed to create ${HOME}/AppImages."
 
 	# Gear Lever's update/replace flow has proven unreliable for LinuxToys.
-	# Remove an existing integrated LinuxToys AppImage first, mirroring
-	# pkg_appimage_rm's systemd behavior, then perform a clean integration.
+	# Remove every existing integrated LinuxToys AppImage first, then perform
+	# a clean integration. The paths come from the desktop entries as well as
+	# ~/AppImages because Gear Lever's AppImage folder is a user setting and a
+	# LinuxToys fallback integration is not known to Gear Lever at all.
 	local -a _installed_appimages=()
-	local _installed_appimage
-	while IFS= read -r _installed_appimage; do
-		[ -n "${_installed_appimage}" ] && _installed_appimages+=("${_installed_appimage}")
-	done < <(find "${HOME}/AppImages" -maxdepth 1 -type f -iname 'linuxtoys*.AppImage' -printf '%f\n' 2>/dev/null)
+	local _installed_appimage _installed_path
+	declare -A _installed_seen=()
+	while IFS= read -r _installed_path; do
+		[ -n "$_installed_path" ] || continue
+		[ -e "$_installed_path" ] || [ -L "$_installed_path" ] || continue
+		[ -n "${_installed_seen[$_installed_path]:-}" ] && continue
+		_installed_seen[$_installed_path]=1
+		_installed_appimages+=("$_installed_path")
+	done < <(
+		_lt_appimage_paths
+		find "${HOME}/AppImages" -maxdepth 1 -type f -iname 'linuxtoys*.AppImage' -print 2>/dev/null || true
+	)
 
-	if [ "${#_installed_appimages[@]}" -gt 1 ]; then
-		error "Multiple LinuxToys AppImages were found in ${HOME}/AppImages; refusing to choose one automatically."
-	elif [ "${#_installed_appimages[@]}" -eq 1 ]; then
-		_installed_appimage="${_installed_appimages[0]}"
-		printf "\e[0;36m[INFO]\e[m Removing existing LinuxToys AppImage...\n"
-		(
-			cd "${HOME}/AppImages" || exit 1
+	if [ "${#_installed_appimages[@]}" -gt 0 ]; then
+		# An interrupted or older update can leave more than one LinuxToys
+		# AppImage behind. They all belong to this app, so remove every one
+		# before integrating the replacement instead of refusing forever.
+		for _installed_appimage in "${_installed_appimages[@]}"; do
+			printf "\e[0;36m[INFO]\e[m Removing existing LinuxToys AppImage: %s...\n" "${_installed_appimage}"
 			# --yes skips Gear Lever's prompt (the piped "y" covers older CLI
 			# builds without it); filter its benign GLib sandbox warnings the
 			# same way packages.bash's _gearlever_filter_output does.
 			# Absolute path: Gear Lever's CLI matches the file argument by exact
-			# string equality against the integrated desktop entry's path, so a
-			# bare name never matches even with cwd inside ~/AppImages.
-			_output=$(echo "y" | flatpak run it.mijorus.gearlever --remove --yes "${HOME}/AppImages/${_installed_appimage}" 2>&1) || exit $?
-			printf '%s\n' "${_output}" | grep -vE '^\*\* \([^)]+\): |^Gtk-Message: ' || true
-		) || error "Failed to remove existing LinuxToys AppImage: ${_installed_appimage}"
+			# string equality against the integrated desktop entry's path.
+			# A fallback-integrated AppImage is not known to Gear Lever and
+			# prints "not integrated"; that is not a failure, the direct
+			# removal below is the normal path for it.
+			_output=$(echo "y" | flatpak run it.mijorus.gearlever --remove --yes \
+				"$_installed_appimage" 2>&1) || true
+			printf '%s\n' "${_output}" | grep -vE \
+				'^\*\* \([^)]+\): |^Gtk-Message: |^This AppImage is not integrated$|^Error: AppImage not integrated$' || true
 
-		if [ -e "${HOME}/AppImages/${_installed_appimage}" ] || [ -L "${HOME}/AppImages/${_installed_appimage}" ]; then
-			error "Existing LinuxToys AppImage is still present after Gear Lever removal."
-		fi
+			if [ -e "$_installed_appimage" ] || [ -L "$_installed_appimage" ]; then
+				rm -f -- "$_installed_appimage" ||
+					error "Failed to remove existing LinuxToys AppImage: ${_installed_appimage}"
+			fi
+			_lt_appimage_cleanup_artifacts "$_installed_appimage" ||
+				error "Failed to remove launch artifacts for: ${_installed_appimage}"
+		done
 	fi
 
 	printf "\e[0;36m[INFO]\e[m Integrating LinuxToys with Gear Lever...\n"
@@ -787,6 +866,33 @@ osappimage() {
 		printf '%s\n' "${_output}" | grep -vE '^\*\* \([^)]+\): |^Gtk-Message: ' || true
 		error "Failed to integrate LinuxToys AppImage with Gear Lever."
 	}
+	printf '%s\n' "${_output}" |
+		grep -vE '^\*\* \([^)]+\): |^Gtk-Message: ' || true
+	if [[ "$_output" == *"This AppImage is already integrated"* ]]; then
+		error "Gear Lever still reports an installed LinuxToys AppImage; the previous launcher could not be replaced."
+	fi
+	if ! _lt_appimage_integrated; then
+		error "Gear Lever did not produce an installed LinuxToys launcher."
+	fi
+
+	# Only remove the native installation after the replacement is verified
+	# and integrated. A failed download or integration must leave the working
+	# package in place.
+	if command -v rpm-ostree >/dev/null 2>&1 && [ -f /run/ostree-booted ] &&
+		rpm -qi linuxtoys >/dev/null 2>&1; then
+		printf "\e[0;36m[INFO]\e[m Removing existing rpm-ostree layered LinuxToys...\n"
+		sudo rpm-ostree remove linuxtoys ||
+			printf "\e[0;33m[WARN]\e[m Failed to remove the layered LinuxToys package; its desktop entry may keep appearing alongside the AppImage.\n"
+	fi
+
+	# Solus native packages can leave a conflicting desktop entry behind when
+	# the AppImage is integrated; the old entry is removed with the package.
+	if [ "${ID:-}" = "solus" ] && command -v eopkg >/dev/null 2>&1 &&
+		eopkg list-installed linuxtoys >/dev/null 2>&1; then
+		printf "\e[0;36m[INFO]\e[m Removing existing eopkg LinuxToys installation...\n"
+		sudo eopkg remove -y linuxtoys ||
+			error "Failed to remove the existing eopkg LinuxToys installation."
+	fi
 
 	info "LinuxToys installed or updated!"
 }
@@ -802,6 +908,78 @@ manjaro() {
         fi
     fi
     { pacman_transaction sudo pamac build linuxtoys-bin && info "LinuxToys installed or updated!"; } || error "Failed to build linuxtoys-bin from the AUR."
+}
+
+# NixOS and its derivatives do not manage packages through the distro package
+# managers the handlers above drive. The project's flake is the supported
+# installation method there: the package goes into the user's Nix profile,
+# while the system generation stays the user's declarative responsibility.
+# Releases made before the flake existed are handled by retrying from the
+# default branch, which carries it.
+osnix() {
+    command -v nix >/dev/null 2>&1 ||
+        error "Nix is required to install LinuxToys on NixOS."
+
+    local _ref _tag=""
+    _ref="github:psygreg/linuxtoys#linuxtoys"
+
+    # Prefer the same release install.sh would install elsewhere. Without
+    # curl (or a usable release API) the default branch still has the flake.
+    if command -v curl >/dev/null 2>&1; then
+        _tag=$(curl -fsSL "https://api.github.com/repos/psygreg/linuxtoys/releases/latest" 2>/dev/null |
+            grep -Pio '"tag_name":\s*"\K[^"]+' | head -n 1 || true)
+    fi
+    if [ -n "$_tag" ]; then
+        _ref="github:psygreg/linuxtoys/${_tag}#linuxtoys"
+    fi
+
+    if [ "${LINUXTOYS_REINSTALL:-0}" = "1" ]; then
+        _lt_note "Removing the existing LinuxToys Nix profile entry..."
+        nix --extra-experimental-features "nix-command flakes" \
+            profile remove linuxtoys >/dev/null 2>&1 || true
+    fi
+
+    _lt_note "Installing LinuxToys from the upstream Nix flake..."
+    if ! nix --extra-experimental-features "nix-command flakes" \
+        profile install "$_ref"; then
+        if [ -n "$_tag" ]; then
+            _lt_warn "Could not install release ${_tag}; trying the default branch (it carries the flake)."
+            _ref="github:psygreg/linuxtoys#linuxtoys"
+            nix --extra-experimental-features "nix-command flakes" \
+                profile install "$_ref" || error "Failed to install LinuxToys with Nix."
+        else
+            error "Failed to install LinuxToys with Nix."
+        fi
+    fi
+
+    # `nix profile install` is a no-op when the flake is already present, so
+    # ask for an explicit upgrade as well. It is harmless on a fresh install.
+    nix --extra-experimental-features "nix-command flakes" \
+        profile upgrade linuxtoys >/dev/null 2>&1 || true
+
+    # A user profile's share/ directory is not part of every desktop session's
+    # XDG_DATA_DIRS (NixOS user profiles are the common case), so mirror the
+    # package's desktop entry and icon into the user's local data directories.
+    # Exec points at the stable profile symlink, so upgrades do not leave a
+    # dangling store path behind.
+    local _profile="${NIX_PROFILE:-$HOME/.nix-profile}"
+    local _desktop="$_profile/share/applications/toys.linux.LinuxToys.desktop"
+    local _apps="$HOME/.local/share/applications"
+    if [ -f "$_desktop" ]; then
+        mkdir -p "$_apps" "$HOME/.local/share/icons/hicolor/scalable/apps"
+        sed "s|^Exec=.*|Exec=$_profile/bin/linuxtoys --gui %U|" \
+            "$_desktop" > "$_apps/toys.linux.LinuxToys.desktop"
+        chmod 644 "$_apps/toys.linux.LinuxToys.desktop"
+        if [ -f "$_profile/share/icons/hicolor/scalable/apps/linuxtoys.svg" ]; then
+            cp "$_profile/share/icons/hicolor/scalable/apps/linuxtoys.svg" \
+                "$HOME/.local/share/icons/hicolor/scalable/apps/linuxtoys.svg"
+            chmod 644 "$HOME/.local/share/icons/hicolor/scalable/apps/linuxtoys.svg"
+        fi
+        command -v update-desktop-database >/dev/null 2>&1 &&
+            update-desktop-database "$_apps" >/dev/null 2>&1 || true
+    fi
+
+    info "LinuxToys installed or updated!"
 }
 
 requires_appimage() {
@@ -829,6 +1007,15 @@ requires_appimage() {
 # only the fallback when no known ID matches, mirroring os-release semantics.
 # Immutable hosts and Solus always take the AppImage route.
 _resolve_route() {
+    # NixOS manages packages declaratively, not through pacman/apt/dnf/zypper;
+    # its supported route is the project's flake. A Nix installation on any
+    # other host is a side installation and keeps that host's native route.
+    local _id_like="${ID_LIKE:-}"
+    if [ "${ID:-}" = nixos ] || [[ " ${_id_like,,} " == *" nixos "* ]]; then
+        _route_handler=osnix
+        _route_kind=""
+        return 0
+    fi
     if requires_appimage || [ "${ID:-}" = solus ]; then
         _route_handler=osappimage
         _route_kind=appimage
@@ -855,6 +1042,24 @@ _resolve_route() {
 }
 
 installer() {
+	if [ -r /etc/os-release ]; then
+		. /etc/os-release
+	else
+		error "Unsupported operating system (no /etc/os-release)."
+	fi
+
+	# Resolve the route first: the NixOS route consumes no release asset and
+	# must not depend on the Python/curl release staging below (a minimal
+	# NixOS host has neither guaranteed).
+	_route_handler="" _route_kind=""
+	_resolve_route || error "Unsupported operating system."
+	_lt_repair=""
+
+	if [ "$_route_handler" = "osnix" ]; then
+		osnix
+		return 0
+	fi
+
 	printf "\e[0;36m[INFO]\e[m Fetching latest release from GitHub...\n"
 	_api=$(curl -fsSL "https://api.github.com/repos/psygreg/linuxtoys/releases/latest" 2>/dev/null)
 
@@ -869,20 +1074,10 @@ installer() {
 
 	_tag_name=$(echo "${_api}" | grep -Pio '"tag_name":\s*"\K[^"]+')
 
-	if [ -r /etc/os-release ]; then
-		. /etc/os-release
-	else
-		error "Unsupported operating system (no /etc/os-release)."
-	fi
-
-	# Resolve the route, then the installed state: an installation already
-	# at this release's version is verified and repaired instead of
-	# blind-reinstalled (a same-version reinstall would silently keep any
-	# damage), and an intact one needs neither the architecture staging nor
-	# any download at all.
-	_route_handler="" _route_kind=""
-	_resolve_route || error "Unsupported operating system."
-	_lt_repair=""
+	# An installation already at this release's version is verified and
+	# repaired instead of blind-reinstalled (a same-version reinstall would
+	# silently keep any damage), and an intact one needs neither the
+	# architecture staging nor any download at all.
 	_lt_repair_gate
 
 	# Stage the release's own architecture validation, verify the host, and
