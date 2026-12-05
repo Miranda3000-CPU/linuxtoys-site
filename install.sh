@@ -67,6 +67,149 @@ _lt_host_exec () {
 }
 
 # ---------------------------------------------------------------------------
+# Polkit-first privilege escalation.
+#
+# The app core authenticates through polkit first: pkexec starts a short-lived
+# root broker (app/privilege_session.py) that retains the authorization for a
+# sliding timeout, and sudo is only the compatibility fallback. This installer
+# also runs before that core exists — a fresh install, the TUI update pipe, or
+# an update from a release predating the broker — so it carries the same
+# dispatcher and stages the release's privilege client when no inherited
+# polkit-first sudo function is available. When the client reports that no
+# polkit session can be opened (exit 3), the real sudo command keeps its
+# normal prompt as the fallback; a cancelled polkit prompt (exit 4) is final.
+# ---------------------------------------------------------------------------
+
+# pkexec locations the app client accepts, including NixOS' wrapper dir.
+_lti_polkit_available () {
+	local _pkexec="${LINUXTOYS_PKEXEC:-}" _candidate
+
+	if [ -n "$_pkexec" ]; then
+		[ -x "$_pkexec" ]
+		return
+	fi
+	for _candidate in /usr/bin/pkexec /run/wrappers/bin/pkexec; do
+		if [ -x "$_candidate" ]; then
+			return 0
+		fi
+	done
+	command -v pkexec >/dev/null 2>&1
+}
+
+# The host's sudo-compatible binary, including run0 wrappers that install no
+# `sudo` symlink. type -P ignores the sudo function defined below.
+_lti_real_sudo_path () {
+	local _path
+
+	_path=$(type -P sudo 2>/dev/null) || _path=""
+	if [ -z "$_path" ]; then
+		_path=$(type -P run0-sudo 2>/dev/null) \
+			|| _path=$(type -P run0-sudo-shim 2>/dev/null) \
+			|| _path=""
+	fi
+	printf '%s\n' "$_path"
+}
+
+# Escalate one command: a cached sudo ticket first (it is already an
+# authorization), then the polkit broker, then the real sudo fallback.
+_lti_priv_sudo () {
+	local _real_sudo _status
+
+	if [ "$(id -u)" -eq 0 ]; then
+		"$@"
+		return $?
+	fi
+
+	_real_sudo=$(_lti_real_sudo_path)
+	if [ -n "$_real_sudo" ] && "$_real_sudo" -n true 2>/dev/null; then
+		"$_real_sudo" "$@"
+		return $?
+	fi
+
+	if [ -n "${_lti_priv_client_path:-}" ] &&
+		command -v python3 >/dev/null 2>&1; then
+		python3 "$_lti_priv_client_path" sudo -- "$@"
+		_status=$?
+		case "$_status" in
+			0) return 0 ;;
+			3) ;; # no polkit session: fall through to the sudo fallback
+			4)
+				printf 'sudo: authentication cancelled\n' >&2
+				return 126
+				;;
+			*) return "$_status" ;;
+		esac
+	fi
+
+	if [ -n "$_real_sudo" ]; then
+		"$_real_sudo" "$@"
+		return $?
+	fi
+	printf 'sudo: no administrative authentication method is available\n' >&2
+	return 1
+}
+
+# Adopt the app core's exported sudo function when present: every current
+# GUI/background updater path already sources linuxtoys.bash, whose sudo is
+# polkit-first. Only a standalone/TUI/legacy-update run gets this installer's
+# dispatcher.
+if ! declare -F sudo >/dev/null 2>&1; then
+	sudo () { _lti_priv_sudo "$@"; }
+	_lti_priv_own_sudo=1
+fi
+
+# Resolve (or fetch) the app's privilege client used by the dispatcher. A
+# failed fetch is never fatal: the dispatcher simply keeps the sudo fallback.
+_lti_priv_prepare () {
+	local _candidate _dir _file
+
+	_lti_priv_client_path=""
+	# An inherited sudo function is already the app's polkit implementation.
+	if [ "${_lti_priv_own_sudo:-0}" != "1" ]; then
+		return 0
+	fi
+	if [ "${LINUXTOYS_PRIV_DISABLE:-0}" = "1" ]; then
+		return 0
+	fi
+
+	_candidate="${LINUXTOYS_PRIV_CLIENT:-}"
+	if [ -n "$_candidate" ] && [ -f "$_candidate" ] &&
+		[ -f "${_candidate%/*}/privilege_session.py" ]; then
+		_lti_priv_client_path=$_candidate
+		return 0
+	fi
+	# Prefer the release-pinned pair so the installer runs the same broker
+	# code as the release it is about to install, not an older installed
+	# tree. A local checkout has no revision and resolves its own pair below.
+	if [ -n "${_release_revision:-}" ] && _lti_polkit_available; then
+		mkdir -p "$_architecture_work/app" || return 0
+		for _file in privilege_client.py privilege_session.py; do
+			_candidate="$_architecture_work/app/$_file"
+			[ -f "$_candidate" ] && continue
+			if ! curl -fsSL \
+				"https://raw.githubusercontent.com/psygreg/linuxtoys/${_release_revision}/p3/app/${_file}" \
+				-o "$_candidate"; then
+				rm -f "$_candidate"
+				return 0
+			fi
+		done
+		_lti_priv_client_path="$_architecture_work/app/privilege_client.py"
+		return 0
+	fi
+	# The staged app dir (trusted checkout) and the installed app are the
+	# fallbacks when no release revision is available.
+	for _dir in "${_architecture_cli%/*}" "${SCRIPT_DIR:-}/app"; do
+		[ -n "$_dir" ] || continue
+		if [ -f "$_dir/privilege_client.py" ] &&
+			[ -f "$_dir/privilege_session.py" ]; then
+			_lti_priv_client_path="$_dir/privilege_client.py"
+			return 0
+		fi
+	done
+	return 0
+}
+
+# ---------------------------------------------------------------------------
 # Native package-manager guard.
 #
 # install.sh drives the distribution's package manager directly, both as the
@@ -688,6 +831,7 @@ architecture_prepare() {
     command -v python3 >/dev/null 2>&1 || error "Python 3 is required for safe architecture validation."
     _architecture_work=$(mktemp -d "${TMPDIR:-/tmp}/linuxtoys-preflight.XXXXXX") || error "Cannot stage preflight."
     trap 'rm -rf -- "${_architecture_work}"' EXIT
+    _release_revision=""
     local source_dir revision file
     source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)
     # Only a user-owned checkout may supply local executable validation code.
@@ -708,7 +852,19 @@ PYLOCAL
         _architecture_cli="$source_dir/p3/app/architecture_cli.py"
     else
         revision=$(python3 -c 'import json,sys; from urllib.parse import quote; print(quote(json.load(sys.stdin)["tag_name"], safe=""))' <<< "$_api") || error "Release has no source tag."
-        revision=$(curl -fsSL "https://api.github.com/repos/psygreg/linuxtoys/commits/$revision" | python3 -c 'import json,re,sys; s=json.load(sys.stdin)["sha"]; assert re.fullmatch("[0-9a-f]{40}",s); print(s)') || error "Cannot resolve immutable release source."
+        revision=$(curl -fsSL "https://api.github.com/repos/psygreg/linuxtoys/commits/$revision" 2>/dev/null | python3 -c 'import json,re,sys; s=json.load(sys.stdin)["sha"]; assert re.fullmatch("[0-9a-f]{40}",s); print(s)' 2>/dev/null) || revision=""
+        if [ -z "$revision" ]; then
+            # The release page still exposes the tag's commit when the API is
+            # rate-limited or blocked, so keep the same immutable-pin flow.
+            _lt_warn "GitHub API unavailable; resolving the release commit from its tag page..."
+            _tag_path=$(python3 -c 'import sys; from urllib.parse import quote; print(quote(sys.argv[1], safe=""))' "$_tag_name") || _tag_path=""
+            revision=$(
+                curl -fsSL "https://github.com/psygreg/linuxtoys/releases/tag/$_tag_path" 2>/dev/null |
+                    python3 -c 'import re,sys; m=re.search(r"/psygreg/linuxtoys/commit/([0-9a-f]{40})", sys.stdin.read()); print(m.group(1) if m else "")'
+            ) || revision=""
+        fi
+        [ -n "$revision" ] || error "Cannot resolve immutable release source."
+        _release_revision=$revision
         mkdir -p "$_architecture_work/app" || error "Cannot stage architecture helper."
         : > "$_architecture_work/app/__init__.py"
         for file in architecture.py architecture_files.py architecture_flatpak.py architecture_cli.py; do
@@ -786,8 +942,8 @@ ossuse() {
         architecture_verify "/tmp/${_rpm_name}"
         if sudo rpm -U --nodeps --replacefiles --replacepkgs "/tmp/${_rpm_name}"; then
             dependencies=(
-                bash git curl wget zenity python3 python3-gobject gtk3
-                python3-requests python3-urllib3 python3-certifi util-linux
+                bash git curl wget python3 python3-gobject gtk3
+                python3-requests python3-urllib3 python3-certifi util-linux polkit
                 libvte-2_91-0 typelib-1_0-Vte-2.91 libappstream5 typelib-1_0-AppStream-1.0
                 AppStream adwaita-icon-theme libzypp-plugin-appdata
             )
@@ -816,8 +972,8 @@ osarch() {
         architecture_verify "/tmp/${_pkg_name}"
         if [ "$ID" = "cachyos" ]; then
             dependencies=(
-                bash git curl wget zenity appstream archlinux-appstream-data
-                python python-gobject python-requests gtk3 vte3 sudo util-linux
+                bash git curl wget appstream archlinux-appstream-data
+                python python-gobject python-requests gtk3 vte3 sudo polkit util-linux
                 webp-pixbuf-loader
             )
             for pkg in "${dependencies[@]}"; do
@@ -1035,7 +1191,10 @@ manjaro() {
                 error "Failed to remove the damaged linuxtoys-bin package."
         fi
     fi
-    { pacman_transaction sudo pamac build linuxtoys-bin && info "LinuxToys installed or updated!"; } || error "Failed to build linuxtoys-bin from the AUR."
+    # --no-confirm is mandatory here: the self-updater runs this handler with no
+    # usable stdin, so pamac's "Apply transaction ? [e/s/N]" prompt would read
+    # EOF and default to N, cancelling the update.
+    { pacman_transaction sudo pamac build --no-confirm linuxtoys-bin && info "LinuxToys installed or updated!"; } || error "Failed to build linuxtoys-bin from the AUR."
 }
 
 # NixOS and its derivatives do not manage packages through the distro package
@@ -1169,6 +1328,71 @@ _resolve_route() {
     esac
 }
 
+# Resolve the latest stable release from GitHub's public pages when the REST
+# API is unavailable (rate limit, blocked API host, ...). Prints the same
+# release shape the installer consumes: tag_name plus assets[] name and URL.
+_lt_fetch_latest_release_web() {
+	python3 - <<'PYREL'
+import html
+import json
+import re
+from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
+from urllib.request import Request, urlopen
+
+HEADERS = {"User-Agent": "LinuxToys Installer", "Accept": "text/html"}
+BASE = "https://github.com/psygreg/linuxtoys"
+
+
+def fetch(url):
+    with urlopen(Request(url, headers=HEADERS), timeout=20) as response:
+        return response.read(8 * 1024 * 1024 + 1), response.geturl()
+
+
+try:
+    data, final_url = fetch(BASE + "/releases/latest")
+    parts = urlsplit(final_url)
+    marker = "/releases/tag/"
+    if marker not in parts.path:
+        raise SystemExit("no release tag in " + final_url)
+    tag_path = parts.path.split(marker, 1)[1]
+    tag = unquote(tag_path).strip("/")
+    assets_path = (
+        parts.path.split(marker, 1)[0]
+        + "/releases/expanded_assets/"
+        + tag_path
+    )
+    assets_url = urlunsplit((parts.scheme, parts.netloc, assets_path, "", ""))
+    data, _ = fetch(assets_url)
+    if len(data) > 8 * 1024 * 1024:
+        raise SystemExit("release assets page exceeds size limit")
+    page = data.decode("utf-8", "replace")
+    assets = []
+    seen = set()
+    for raw in re.findall(r'href="([^"]+)"', page):
+        href = html.unescape(raw)
+        if "/releases/download/" not in href:
+            continue
+        url = urljoin("https://github.com/", href)
+        parsed = urlsplit(url)
+        if parsed.scheme != "https":
+            continue
+        if "/psygreg/linuxtoys/releases/download/" not in parsed.path:
+            continue
+        name = unquote(parsed.path.rsplit("/", 1)[-1]).strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        assets.append({"name": name, "browser_download_url": url})
+    if not assets:
+        raise SystemExit("release page lists no assets")
+    print(json.dumps({"tag_name": tag, "body": "", "assets": assets}))
+except SystemExit:
+    raise
+except Exception as exc:
+    raise SystemExit(str(exc))
+PYREL
+}
+
 installer() {
 	if [ -r /etc/os-release ]; then
 		. /etc/os-release
@@ -1192,15 +1416,27 @@ installer() {
 	_api=$(curl -fsSL "https://api.github.com/repos/psygreg/linuxtoys/releases/latest" 2>/dev/null)
 
 	if [ -z "${_api}" ]; then
-		printf "\e[0;33m[WARN]\e[m GitHub unavailable, trying Gitea server at git.linux.toys...\n"
-		_api=$(curl -fsSL "https://git.linux.toys/api/v1/repos/psygreg/linuxtoys/releases/latest" 2>/dev/null)
+		printf "\e[0;33m[WARN]\e[m GitHub API unavailable, trying the GitHub release page...\n"
+		_api=$(_lt_fetch_latest_release_web 2>/dev/null) || _api=""
 	fi
 
 	if [ -z "${_api}" ]; then
-		error "Failed to fetch release information from GitHub and git.linux.toys"
+		error "Failed to fetch release information from GitHub"
 	fi
 
 	_tag_name=$(echo "${_api}" | grep -Pio '"tag_name":\s*"\K[^"]+')
+
+	if [ -z "${_tag_name}" ]; then
+		# A proxy or captive portal can answer the API with a 200 page that
+		# carries no release JSON; fall back to the public release page too.
+		printf "\e[0;33m[WARN]\e[m GitHub API response was unusable, trying the GitHub release page...\n"
+		_api=$(_lt_fetch_latest_release_web 2>/dev/null) || _api=""
+		_tag_name=$(echo "${_api}" | grep -Pio '"tag_name":\s*"\K[^"]+')
+	fi
+
+	if [ -z "${_tag_name}" ]; then
+		error "Failed to fetch release information from GitHub"
+	fi
 
 	# An installation already at this release's version is verified and
 	# repaired instead of blind-reinstalled (a same-version reinstall would
@@ -1212,6 +1448,10 @@ installer() {
 	# select exactly one verified native release asset with its checksum
 	# manifest (no positional/foreign fallback).
 	architecture_prepare
+	# Put the app's polkit-first privilege dispatcher in place before any
+	# handler runs. The release-pinned client is only fetched when this shell
+	# did not inherit the app core's own sudo function.
+	_lti_priv_prepare
 	_checksum_url=$(python3 -c 'import json,sys; a=[x["browser_download_url"] for x in json.load(sys.stdin).get("assets",[]) if x.get("name")=="sha256sums.txt"]; assert len(a)==1 and a[0].startswith("https://"); print(a[0])' <<< "$_api") || error "Release has no unique checksum manifest."
 	curl -fsSL "$_checksum_url" -o "$_architecture_work/sha256sums.txt" || error "Cannot download release checksums."
 
